@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# sshl - resilient ssh loop for persistent tmux sessions.
+#
+# Usage:  sshl [host]      (no arg -> $SSHL_HOST; export it in your shell rc)
+#         sshl myhost
+#
+# The remote side is expected to land in a persistent tmux session
+# (your `tmuxs` attach-or-create). This wrapper:
+#   * reconnects automatically after MacBook sleep / network drops
+#   * resets the local terminal on every disconnect, so leftover
+#     tmux mouse-tracking escape codes can't corrupt iTerm
+#   * exits cleanly when you intentionally detach tmux (prefix-d)
+#
+# Quit for good:  detach tmux (prefix then d)  -> wrapper exits.
+# Force quit while it's waiting to reconnect:   press Ctrl-C twice.
+
+set -u
+
+HOST="${1:-${SSHL_HOST:?set SSHL_HOST or pass a host}}"
+
+# Faster dead-peer detection than the ssh_config default: ~45s after
+# a sleep instead of ~3min. ConnectTimeout keeps reconnect attempts snappy.
+SSH_OPTS=(
+  -o ServerAliveInterval=15
+  -o ServerAliveCountMax=3
+  -o ConnectTimeout=10
+  -o ExitOnForwardFailure=no
+)
+
+reset_term() {
+  # Disable every mouse-tracking + bracketed-paste mode tmux may have
+  # left on, leave the alternate screen, restore cursor/keypad/SGR,
+  # then sanitize the tty line settings.
+  printf '\033[?1000l\033[?1002l\033[?1003l\033[?1005l\033[?1006l\033[?1015l\033[?2004l\033[?1049l\033[?25h\033[?7h\033>\033[0m'
+  stty sane 2>/dev/null || true
+}
+
+# --- herdr: surface the remote claude as an agent in this pane ---
+# Delegates to the "Remote Agent Watch" herdr plugin (linked from
+# ~/work/herdr-remote-agent-watch), which watches this pane's screen and
+# reports a remote claude as a live agent. Stop on exit so the agent
+# disappears from the sidebar as soon as sshl ends.
+# Override with HERDR_WATCH=/path/to/watch.sh if you cloned elsewhere.
+HERDR_WATCH="${HERDR_WATCH:-$HOME/work/herdr-remote-agent-watch/watch.sh}"
+if [ "${HERDR_ENV:-}" = "1" ] && [ -n "${HERDR_PANE_ID:-}" ] && [ -x "$HERDR_WATCH" ]; then
+  bash "$HERDR_WATCH" "$HERDR_PANE_ID"
+  trap 'bash "$HERDR_WATCH" --stop "$HERDR_PANE_ID"' EXIT
+fi
+
+attempt=0
+while true; do
+  ssh "${SSH_OPTS[@]}" "$HOST"
+  rc=$?
+
+  # Always clean the local terminal once ssh returns, regardless of why.
+  reset_term
+
+  # rc 0   -> remote command finished normally (you detached/quit tmux).
+  # rc 130 -> you hit Ctrl-C at the remote shell.
+  # Anything else (255 on drop/timeout, etc.) -> connection lost; retry.
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 130 ]; then
+    printf '\n\033[2m[sshl] %s closed cleanly (rc=%s). Bye.\033[0m\n' "$HOST" "$rc"
+    exit 0
+  fi
+
+  attempt=$((attempt + 1))
+  # Backoff: 2s, 4s, 6s, capped at 10s.
+  delay=$((attempt * 2)); [ "$delay" -gt 10 ] && delay=10
+
+  printf '\n\033[33m[sshl] %s lost (rc=%s). Reconnecting in %ss... (Ctrl-C to abort)\033[0m\n' \
+    "$HOST" "$rc" "$delay"
+
+  # Let a single Ctrl-C during the wait abort the whole wrapper.
+  if ! sleep "$delay"; then
+    printf '\n\033[2m[sshl] aborted.\033[0m\n'
+    exit 0
+  fi
+done
